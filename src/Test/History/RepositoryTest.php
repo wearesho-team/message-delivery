@@ -176,6 +176,47 @@ abstract class RepositoryTest extends TestCase
         self::assertSame($id, $repo->get('b')->gatewayId);
     }
 
+    public function testUnresolvedClaimsOnlyDeferReportsForTheirOwnRequest(): void
+    {
+        $repo = $this->repository;
+        $repo->claim(new Request(
+            $this->scope,
+            'other',
+            new Attempt('unresolved', $this->message, 'unrelated', 'first'),
+        ));
+        $repo->claim(new Request(
+            $this->scope,
+            'bulk',
+            new Attempt('a', $this->message, 'client-a', 'second'),
+            new Attempt('b', $this->message, 'client-b', 'third'),
+        ));
+        $repo->record(new SubmissionResult('a', SubmissionStatus::Accepted, 'shared'));
+
+        $wrongReceiver = new Reference($this->scope, 'shared', recipientKey: 'first');
+        $wrongClient = new Reference($this->scope, 'shared', 'unrelated', 'first');
+        self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($wrongReceiver, 'one')));
+        self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($wrongClient, 'two')));
+        $sibling = $this->report(new Reference($this->scope, 'shared', 'client-b', 'third'));
+        self::assertSame(ReceiptOutcome::Unmatched, $repo->apply($sibling));
+        $repo->record(new SubmissionResult('b', SubmissionStatus::Accepted, 'shared'));
+        self::assertSame(ReceiptOutcome::Applied, $repo->apply($sibling));
+        self::assertSame(DeliveryStatus::Unknown, $repo->get('a')->status());
+        self::assertNull($repo->get('unresolved')->result);
+    }
+
+    public function testPendingClientCannotClaimAnUnrelatedGateway(): void
+    {
+        $this->submit();
+        $this->repository->claim(new Request(
+            $this->scope,
+            'unrelated',
+            new Attempt('b', $this->message, 'client-b'),
+        ));
+        $wrong = $this->report(new Reference($this->scope, 'gateway', 'client-b'));
+        self::assertSame(ReceiptOutcome::Conflict, $this->repository->apply($wrong));
+        self::assertNull($this->repository->get('b')->result);
+    }
+
     public function testMultipleMatchesAreNeverResolvedByRowOrder(): void
     {
         $this->submit();

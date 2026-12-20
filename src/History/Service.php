@@ -43,6 +43,7 @@ final readonly class Service implements ServiceInterface
         foreach ($request->attempts as $attempt) {
             $results[$attempt->id] = null;
         }
+        $storageFailed = false;
         try {
             foreach ($this->adapter->submit($request) as $result) {
                 if (
@@ -53,15 +54,22 @@ final readonly class Service implements ServiceInterface
                     throw new \UnexpectedValueException('Invalid, duplicate or foreign submission result');
                 }
                 $results[$result->attemptId] = $result;
-                $this->repository->record($result);
+                try {
+                    $this->repository->record($result);
+                } catch (\Throwable $error) {
+                    $storageFailed = true;
+                    throw $error;
+                }
             }
         } finally {
-            // Covers synchronous throws, interrupted generators and truncated responses.
-            foreach ($request->attempts as $attempt) {
-                if ($results[$attempt->id] === null) {
-                    $unknown = new SubmissionResult($attempt->id, SubmissionStatus::Unknown);
-                    $this->repository->record($unknown);
-                    $results[$attempt->id] = $unknown;
+            // Never mask a storage failure with another write. Leave the claim for reconciliation.
+            if (!$storageFailed) {
+                foreach ($request->attempts as $attempt) {
+                    if ($results[$attempt->id] === null) {
+                        $unknown = new SubmissionResult($attempt->id, SubmissionStatus::Unknown);
+                        $this->repository->record($unknown);
+                        $results[$attempt->id] = $unknown;
+                    }
                 }
             }
         }

@@ -122,6 +122,20 @@ final class ServiceTest extends TestCase
         $service->submit($this->request);
     }
 
+    public function testStorageFailureStopsWritesAndSurfacesOriginalError(): void
+    {
+        $storage = $this->createMock(D\History\RepositoryInterface::class);
+        $failure = new \RuntimeException('write failed');
+        $storage->expects(self::once())->method('record')->willThrowException($failure);
+        $service = new Service(new D\StubService($this->scope), $storage);
+        try {
+            $service->submit($this->request);
+            self::fail('Storage error swallowed');
+        } catch (\RuntimeException $error) {
+            self::assertSame($failure, $error);
+        }
+    }
+
     public function testStubSendsWithoutInventingDelivery(): void
     {
         $service = new Service(new D\StubService($this->scope), $this->repo);

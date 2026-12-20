@@ -81,7 +81,7 @@ final class MemoryRepository implements RepositoryInterface
     {
         $client = null;
         $gateways = [];
-        $pendingReceiver = false;
+        $pendingRequests = [];
         foreach ($this->items as $item) {
             if (!$item->scope->equals($ref->scope)) {
                 continue;
@@ -96,7 +96,7 @@ final class MemoryRepository implements RepositoryInterface
                 $ref->recipientKey !== null && $item->attempt->recipientKey === $ref->recipientKey
                 && $item->result === null
             ) {
-                $pendingReceiver = true;
+                $pendingRequests[$item->requestId] = true;
             }
         }
 
@@ -105,7 +105,8 @@ final class MemoryRepository implements RepositoryInterface
                 return $gateways ? ReceiptOutcome::Conflict : ReceiptOutcome::Unmatched;
             }
             if ($client->result === null) {
-                return ReceiptOutcome::Unmatched;
+                $sameRequest = array_any($gateways, static fn(Item $item) => $item->requestId === $client->requestId);
+                return !$gateways || $sameRequest ? ReceiptOutcome::Unmatched : ReceiptOutcome::Conflict;
             }
             if ($ref->gatewayId !== null && $client->gatewayId !== $ref->gatewayId) {
                 // A verified client can recover a previously unseen gateway ID after a timeout.
@@ -136,7 +137,11 @@ final class MemoryRepository implements RepositoryInterface
         ));
         if (!$matches) {
             // A bulk receipt may arrive between two record() calls.
-            return $client === null && $pendingReceiver ? ReceiptOutcome::Unmatched : ReceiptOutcome::Conflict;
+            $pendingSibling = $client === null && array_any(
+                $gateways,
+                static fn(Item $item) => isset($pendingRequests[$item->requestId]),
+            );
+            return $pendingSibling ? ReceiptOutcome::Unmatched : ReceiptOutcome::Conflict;
         }
         return count($matches) === 1 ? $matches[0] : ReceiptOutcome::Ambiguous;
     }

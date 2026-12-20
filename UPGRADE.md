@@ -139,7 +139,9 @@ deduplicate different recipients or different lifecycle events.
 - Store the result once. Keep the effective gateway binding separate. After an
   Unknown or Accepted result without a gateway ID, a verified client match can
   bind a previously unused gateway ID from concrete evidence. Keep the original
-  submission outcome. Require all supplied identifiers to agree.
+  submission outcome. Require all supplied identifiers to agree. Once a gateway
+  ID is known, only an unresolved sibling in the same request can defer matching
+  for that ID. A pending attempt in another request cannot excuse an ID mismatch.
 - Apply under a transaction. Serialize competing claims and receipt updates,
   including gateway recovery. Deduplicate by provider, account and event ID.
   Use a stable source-prefixed fingerprint of normalized facts where no event ID
