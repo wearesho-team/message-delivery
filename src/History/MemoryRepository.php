@@ -104,6 +104,9 @@ final class MemoryRepository implements RepositoryInterface
             if ($client === null) {
                 return $gateways ? ReceiptOutcome::Conflict : ReceiptOutcome::Unmatched;
             }
+            if ($ref->recipientKey !== null && $client->attempt->recipientKey !== $ref->recipientKey) {
+                return ReceiptOutcome::Conflict;
+            }
             if ($client->result === null) {
                 $sameRequest = array_any($gateways, static fn(Item $item) => $item->requestId === $client->requestId);
                 return !$gateways || $sameRequest ? ReceiptOutcome::Unmatched : ReceiptOutcome::Conflict;

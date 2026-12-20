@@ -196,6 +196,8 @@ abstract class RepositoryTest extends TestCase
         $wrongClient = new Reference($this->scope, 'shared', 'unrelated', 'first');
         self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($wrongReceiver, 'one')));
         self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($wrongClient, 'two')));
+        $mismatch = new Reference($this->scope, 'shared', 'client-b', 'second');
+        self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($mismatch, 'mismatch')));
         $sibling = $this->report(new Reference($this->scope, 'shared', 'client-b', 'third'));
         self::assertSame(ReceiptOutcome::Unmatched, $repo->apply($sibling));
         $repo->record(new SubmissionResult('b', SubmissionStatus::Accepted, 'shared'));
