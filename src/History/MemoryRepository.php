@@ -4,58 +4,140 @@ declare(strict_types=1);
 
 namespace Wearesho\Delivery\History;
 
-use Wearesho\Delivery;
+use Wearesho\Delivery\DeliveryReceipt;
+use Wearesho\Delivery\DuplicateClaimException;
+use Wearesho\Delivery\Reference;
+use Wearesho\Delivery\Request;
+use Wearesho\Delivery\SubmissionResult;
+use Wearesho\Delivery\SubmissionStatus;
 
-class MemoryRepository implements RepositoryInterface
+/** Single-process reference implementation for tests. */
+final class MemoryRepository implements RepositoryInterface
 {
-    /** @var ItemInterface[] */
-    private array $history = [];
+    /** @var array<array-key, Item> */
+    private array $items = [];
 
-    public function add(string $serviceName, Delivery\ResultInterface $item): ItemInterface
+    /** @var array<string, DeliveryReceipt> */
+    private array $events = [];
+
+    public function claim(Request $request): void
     {
-        return $this->history[] = new Item(
-            id: count($this->history),
-            result: $item,
-            serviceName: $serviceName,
-        );
-    }
-
-    public function batch(string $serviceName, array $items): array
-    {
-        return array_map(
-            fn(Delivery\ResultInterface $result) => $this->add($serviceName, $result),
-            $items
-        );
-    }
-
-    public function update(
-        ItemInterface $item,
-        Delivery\ResultInterface $result,
-        ?string $serviceName = null
-    ): ItemInterface {
-        if (!array_key_exists($item->id(), $this->history)) {
-            throw new \InvalidArgumentException("Item {$item->id()} not found");
-        }
-        return $this->history[$item->id()] = new Item(
-            id: $item->id(),
-            result: $result,
-            serviceName: $serviceName ?? $item->serviceName(),
-            at: $item->at(),
-        );
-    }
-
-    public function getById(int $id): ?ItemInterface
-    {
-        return $this->history[$id] ?? null;
-    }
-
-    public function getByResultId(string $serviceName, string $resultId): ?ItemInterface
-    {
-        foreach ($this->history as $historyItem) {
-            if ($historyItem->result()->messageId() === $resultId) {
-                return $historyItem;
+        $claims = [];
+        $claimedAt = new \DateTimeImmutable();
+        $clients = array_column($request->attempts, 'clientId');
+        foreach ($this->items as $item) {
+            if (!$item->scope->equals($request->scope)) {
+                continue;
+            }
+            $client = $item->attempt->clientId;
+            if ($item->requestId === $request->id || ($client !== null && in_array($client, $clients, true))) {
+                throw new DuplicateClaimException('Request or client ID already claimed in this scope');
             }
         }
-        return null;
+        foreach ($request->attempts as $attempt) {
+            if (isset($this->items[$attempt->id])) {
+                throw new DuplicateClaimException('Attempt already claimed');
+            }
+            $claims[$attempt->id] = new Item($request->scope, $request->id, $attempt, $claimedAt);
+        }
+        $this->items += $claims;
+    }
+
+    public function record(SubmissionResult $result): void
+    {
+        $item = $this->get($result->attemptId) ?? throw new \LogicException('Unclaimed attempt');
+        $this->items[$result->attemptId] = $item->withResult($result);
+    }
+
+    public function get(string $attemptId): ?Item
+    {
+        return $this->items[$attemptId] ?? null;
+    }
+
+    public function apply(DeliveryReceipt $receipt): ReceiptOutcome
+    {
+        $scope = $receipt->reference->scope;
+        $key = serialize([$scope->provider, $scope->account, $receipt->eventId]);
+        if (isset($this->events[$key])) {
+            return $this->events[$key]->equals($receipt) ? ReceiptOutcome::Duplicate : ReceiptOutcome::Conflict;
+        }
+        $item = $this->resolve($receipt->reference);
+        if ($item instanceof ReceiptOutcome) {
+            return $item;
+        }
+        $projection = $item->project($receipt);
+        if ($projection instanceof Item) {
+            $this->items[$item->attempt->id] = $projection;
+            $this->events[$key] = $receipt;
+            return ReceiptOutcome::Applied;
+        }
+        if ($projection === ReceiptOutcome::Ignored) {
+            $this->events[$key] = $receipt;
+        }
+        return $projection;
+    }
+
+    private function resolve(Reference $ref): Item|ReceiptOutcome
+    {
+        $client = null;
+        $gateways = [];
+        $pendingReceiver = false;
+        foreach ($this->items as $item) {
+            if (!$item->scope->equals($ref->scope)) {
+                continue;
+            }
+            if ($ref->clientId !== null && $item->attempt->clientId === $ref->clientId) {
+                $client = $item;
+            }
+            if ($ref->gatewayId !== null && $item->gatewayId === $ref->gatewayId) {
+                $gateways[] = $item;
+            }
+            if (
+                $ref->recipientKey !== null && $item->attempt->recipientKey === $ref->recipientKey
+                && $item->result === null
+            ) {
+                $pendingReceiver = true;
+            }
+        }
+
+        if ($ref->clientId !== null) {
+            if ($client === null) {
+                return $gateways ? ReceiptOutcome::Conflict : ReceiptOutcome::Unmatched;
+            }
+            if ($client->result === null) {
+                return ReceiptOutcome::Unmatched;
+            }
+            if ($ref->gatewayId !== null && $client->gatewayId !== $ref->gatewayId) {
+                // A verified client can recover a previously unseen gateway ID after a timeout.
+                if (
+                    $client->gatewayId !== null || $gateways
+                    || !in_array($client->result->status, [SubmissionStatus::Accepted, SubmissionStatus::Unknown], true)
+                ) {
+                    return ReceiptOutcome::Conflict;
+                }
+            }
+            $candidates = [$client];
+        } else {
+            $candidates = $gateways;
+        }
+
+        if (!$candidates) {
+            return ReceiptOutcome::Unmatched;
+        }
+        if ($ref->recipientKey === null) {
+            if (count($candidates) > 1 || $candidates[0]->attempt->recipientKey !== null) {
+                return ReceiptOutcome::Ambiguous;
+            }
+            return $candidates[0];
+        }
+        $matches = array_values(array_filter(
+            $candidates,
+            static fn(Item $item) => $item->attempt->recipientKey === $ref->recipientKey,
+        ));
+        if (!$matches) {
+            // A bulk receipt may arrive between two record() calls.
+            return $client === null && $pendingReceiver ? ReceiptOutcome::Unmatched : ReceiptOutcome::Conflict;
+        }
+        return count($matches) === 1 ? $matches[0] : ReceiptOutcome::Ambiguous;
     }
 }

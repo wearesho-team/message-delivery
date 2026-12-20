@@ -4,25 +4,24 @@ declare(strict_types=1);
 
 namespace Wearesho\Delivery\History;
 
-use Wearesho\Delivery;
+use Wearesho\Delivery\DeliveryReceipt;
+use Wearesho\Delivery\DuplicateClaimException;
+use Wearesho\Delivery\Request;
+use Wearesho\Delivery\SubmissionResult;
 
 interface RepositoryInterface
 {
-    public function add(string $serviceName, Delivery\ResultInterface $item): ItemInterface;
-
     /**
-     * @param Delivery\ResultInterface[] $items
-     * @return ItemInterface[]
+     * Atomically reserve every attempt before transport. No partial claims.
+     * @throws DuplicateClaimException On a repeated attempt or scoped request/client ID.
      */
-    public function batch(string $serviceName, array $items): array;
+    public function claim(Request $request): void;
 
-    public function update(
-        ItemInterface $item,
-        Delivery\ResultInterface $result,
-        ?string $serviceName = null
-    ): ItemInterface;
+    /** Store the immediate outcome once. Never overwrite an earlier result. */
+    public function record(SubmissionResult $result): void;
 
-    public function getById(int $id): ?ItemInterface;
+    public function get(string $attemptId): ?Item;
 
-    public function getByResultId(string $serviceName, string $resultId): ?ItemInterface;
+    /** Resolve, deduplicate and advance under one transaction. See RepositoryTest. */
+    public function apply(DeliveryReceipt $receipt): ReceiptOutcome;
 }

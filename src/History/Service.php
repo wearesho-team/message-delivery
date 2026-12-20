@@ -4,44 +4,68 @@ declare(strict_types=1);
 
 namespace Wearesho\Delivery\History;
 
-use Wearesho\Delivery;
 use Wearesho\Delivery\BalanceInterface;
-use Wearesho\Delivery\ResultInterface;
+use Wearesho\Delivery\Request;
+use Wearesho\Delivery\Scope;
+use Wearesho\Delivery\ServiceInterface;
+use Wearesho\Delivery\SubmissionResult;
+use Wearesho\Delivery\SubmissionStatus;
 
-class Service implements Delivery\Batch\ServiceInterface
+final readonly class Service implements ServiceInterface
 {
-    public function __construct(
-        private readonly Delivery\Batch\ServiceInterface $baseService,
-        private readonly RepositoryInterface $repository
-    ) {
+    public function __construct(private ServiceInterface $adapter, private RepositoryInterface $repository)
+    {
+    }
+
+    public function scope(): Scope
+    {
+        return $this->adapter->scope();
     }
 
     public function balance(): BalanceInterface
     {
-        return $this->baseService->balance();
+        return $this->adapter->balance();
     }
 
-    public function name(): string
+    public function validate(Request $request): void
     {
-        return $this->baseService->name();
+        $this->scope()->assertMatches($request->scope);
+        $this->adapter->validate($request);
     }
 
-    public function send(Delivery\MessageInterface $message): ResultInterface
+    /** @return list<SubmissionResult> Fully persisted, in input order. */
+    public function submit(Request $request): array
     {
-        $result = $this->baseService->send($message);
-        $this->repository->add($this->baseService->name(), $result);
-        return $result;
-    }
+        $this->validate($request);
+        $this->repository->claim($request);
 
-    public function batch(iterable $messages): iterable
-    {
         $results = [];
-        foreach ($this->baseService->batch($messages) as $resultItem) {
-            $results[] = $resultItem;
-            yield $resultItem;
+        foreach ($request->attempts as $attempt) {
+            $results[$attempt->id] = null;
         }
-        if (!empty($results)) {
-            $this->repository->batch($this->baseService->name(), $results);
+        try {
+            foreach ($this->adapter->submit($request) as $result) {
+                if (
+                    !$result instanceof SubmissionResult
+                    || !array_key_exists($result->attemptId, $results)
+                    || $results[$result->attemptId] !== null
+                ) {
+                    throw new \UnexpectedValueException('Invalid, duplicate or foreign submission result');
+                }
+                $results[$result->attemptId] = $result;
+                $this->repository->record($result);
+            }
+        } finally {
+            // Covers synchronous throws, interrupted generators and truncated responses.
+            foreach ($request->attempts as $attempt) {
+                if ($results[$attempt->id] === null) {
+                    $unknown = new SubmissionResult($attempt->id, SubmissionStatus::Unknown);
+                    $this->repository->record($unknown);
+                    $results[$attempt->id] = $unknown;
+                }
+            }
         }
+
+        return array_values($results);
     }
 }

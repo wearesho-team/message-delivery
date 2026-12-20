@@ -1,6 +1,17 @@
 Wearesho Message Delivery
 =========================
 
+3.0.0 (unreleased)
+------------------
+
+- Replace single and batch result APIs with scoped requests, per-recipient attempts
+  and separate submission results and delivery receipts.
+- Add optional lookup and webhook contracts and reusable history conformance tests.
+- Claim before transport, persist partial results eagerly and reconcile reports
+  without regressing delivery evidence.
+- Use native immutable timestamps and remove the Carbon dependency.
+- See [UPGRADE.md](UPGRADE.md) for breaking changes and adapter examples.
+
 2.4.0
 -----
 

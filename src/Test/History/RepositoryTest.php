@@ -5,15 +5,25 @@ declare(strict_types=1);
 namespace Wearesho\Delivery\Test\History;
 
 use PHPUnit\Framework\TestCase;
+use Wearesho\Delivery\Attempt;
+use Wearesho\Delivery\DeliveryReceipt;
+use Wearesho\Delivery\DeliveryStatus;
+use Wearesho\Delivery\DuplicateClaimException;
+use Wearesho\Delivery\History\ReceiptOutcome;
 use Wearesho\Delivery\History\RepositoryInterface;
-use Wearesho\Delivery\History\ItemInterface;
-use Wearesho\Delivery\ResultInterface;
-use Wearesho\Delivery\MessageInterface;
-use Wearesho\Delivery\Result;
+use Wearesho\Delivery\Message;
+use Wearesho\Delivery\Reference;
+use Wearesho\Delivery\Request;
+use Wearesho\Delivery\Scope;
+use Wearesho\Delivery\SubmissionResult;
+use Wearesho\Delivery\SubmissionStatus;
 
+/** Extend with a fresh, empty repository per test. */
 abstract class RepositoryTest extends TestCase
 {
     protected RepositoryInterface $repository;
+    private Scope $scope;
+    private Message $message;
 
     abstract protected function createRepository(): RepositoryInterface;
 
@@ -21,185 +31,198 @@ abstract class RepositoryTest extends TestCase
     {
         parent::setUp();
         $this->repository = $this->createRepository();
+        $this->scope = new Scope('example', 'primary');
+        $this->message = new Message('Hello', 'receiver');
     }
 
-    public function testAdd(): void
-    {
-        // Arrange
-        $result = $this->createResult('msg_123');
-        $serviceName = 'serviceNameTest';
-
-        // Act
-        $item = $this->repository->add($serviceName, $result);
-
-        // Assert
-        $this->assertInstanceOf(ItemInterface::class, $item);
-        $this->validateItem($item, $result, $serviceName);
-
-        // Verify item can be retrieved
-        $retrievedById = $this->repository->getById($item->id());
-        $this->assertNotNull($retrievedById);
-        $this->assertEquals($item->id(), $retrievedById->id());
-
-        $retrievedByResultId = $this->repository->getByResultId(
-            $serviceName,
-            $result->messageId()
+    private function report(
+        Reference $ref,
+        string $event = 'event',
+        DeliveryStatus $status = DeliveryStatus::Delivered,
+        ?string $at = null,
+    ): DeliveryReceipt {
+        return new DeliveryReceipt(
+            $ref,
+            $event,
+            $status,
+            $status->value,
+            $at === null ? null : new \DateTimeImmutable($at),
         );
-        $this->assertNotNull($retrievedByResultId);
-        $this->assertEquals($item->id(), $retrievedByResultId->id());
     }
 
-    public function testGetById(): void
-    {
-        // Test non-existent item
-        $this->assertNull($this->repository->getById(999999));
-
-        // Test existing item
-        $result = $this->createResult('msg_123');
-        $serviceName = 'serviceNameTest';
-        $addedItem = $this->repository->add($serviceName, $result);
-
-        $item = $this->repository->getById($addedItem->id());
-        $this->assertNotNull($item);
-        $this->assertEquals($addedItem->id(), $item->id());
-        $this->validateItem($item, $result, $serviceName);
+    private function submit(
+        string $id = 'a',
+        ?string $gateway = 'gateway',
+        SubmissionStatus $status = SubmissionStatus::Accepted,
+        ?Scope $scope = null,
+    ): Reference {
+        $scope ??= $this->scope;
+        $this->repository->claim(new Request($scope, 'req-' . $id, new Attempt($id, $this->message, 'client-' . $id)));
+        $this->repository->record(new SubmissionResult($id, $status, $gateway));
+        return new Reference($scope, $gateway, 'client-' . $id);
     }
 
-    public function testGetByResultId(): void
+    public function testClaimsAreAtomicAndScoped(): void
     {
-        // Test non-existent item
-        $this->assertNull(
-            $this->repository->getByResultId('nonExistentService', 'non_existent_id')
-        );
-
-        // Test existing item
-        $result = $this->createResult('msg_456');
-        $serviceName = 'serviceNameTest';
-        $addedItem = $this->repository->add($serviceName, $result);
-
-        $item = $this->repository->getByResultId($serviceName, $result->messageId());
-        $this->assertNotNull($item);
-        $this->assertEquals($addedItem->id(), $item->id());
-        $this->validateItem($item, $result, $serviceName);
+        $repo = $this->repository;
+        $this->submit();
+        $new = new Attempt('new', $this->message, 'new');
+        foreach (
+            [
+            new Request($this->scope, 'req-a', $new),
+            new Request($this->scope, 'other', $new, new Attempt('a', $this->message)),
+            new Request($this->scope, 'other', $new, new Attempt('b', $this->message, 'client-a')),
+            ] as $duplicate
+        ) {
+            try {
+                $repo->claim($duplicate);
+                self::fail('Duplicate claim succeeded');
+            } catch (DuplicateClaimException) {
+                self::assertNull($repo->get('new'));
+            }
+        }
+        $other = new Scope('example', 'secondary');
+        $repo->claim(new Request($other, 'req-a', new Attempt('b', $this->message, 'client-a')));
+        self::assertNull($repo->get('b')->result);
+        $this->expectException(DuplicateClaimException::class);
+        $repo->claim(new Request($other, 'other', new Attempt('a', $this->message)));
     }
 
-    public function testBatch(): void
+    public function testRecordRequiresClaim(): void
     {
-        // Arrange
-        $results = [
-            $this->createResult('msg_1'),
-            $this->createResult('msg_2'),
-            $this->createResult('msg_3'),
-        ];
-        $serviceName = 'serviceNameTestBatch';
+        $this->expectException(\LogicException::class);
+        $this->repository->record(new SubmissionResult('absent', SubmissionStatus::Rejected));
+    }
 
-        // Act
-        $items = $this->repository->batch($serviceName, $results);
+    public function testCannotOverwriteRecordedSubmission(): void
+    {
+        $this->submit();
+        $this->expectException(\LogicException::class);
+        $this->repository->record(new SubmissionResult('a', SubmissionStatus::Unknown));
+    }
 
-        // Assert
-        $this->assertCount(count($results), $items);
-        foreach ($items as $index => $item) {
-            $this->assertInstanceOf(ItemInterface::class, $item);
-            $this->validateItem($item, $results[$index], $serviceName);
+    public function testEarlyEventReplayAndScopedDeduplication(): void
+    {
+        $repo = $this->repository;
+        $ref = new Reference($this->scope, '001', 'client');
+        $event = $this->report($ref);
+        self::assertSame(ReceiptOutcome::Unmatched, $repo->apply($event));
+        $repo->claim(new Request($this->scope, 'request', new Attempt('a', $this->message, 'client')));
+        self::assertSame(ReceiptOutcome::Unmatched, $repo->apply($event));
+        $repo->record(new SubmissionResult('a', SubmissionStatus::Accepted, '001'));
+        self::assertSame(ReceiptOutcome::Applied, $repo->apply($event));
+        self::assertSame(ReceiptOutcome::Duplicate, $repo->apply($this->report($ref)));
+        self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($ref, 'event', DeliveryStatus::Read)));
+        self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report(new Reference($this->scope, '1'))));
+        self::assertSame(DeliveryStatus::Delivered, $repo->get('a')->status());
 
-            // Verify each item can be retrieved
-            $retrievedById = $this->repository->getById($item->id());
-            $this->assertNotNull($retrievedById);
-            $this->assertEquals($item->id(), $retrievedById->id());
-
-            $retrievedByResultId = $this->repository->getByResultId($serviceName, $results[$index]->messageId());
-            $this->assertNotNull($retrievedByResultId);
-            $this->assertEquals($item->id(), $retrievedByResultId->id());
+        foreach ([new Scope('example', 'other'), new Scope('other', 'primary')] as $i => $scope) {
+            $other = $this->report(new Reference($scope, '001'));
+            self::assertSame(ReceiptOutcome::Unmatched, $repo->apply($other));
+            $this->submit("other-$i", '001', scope: $scope);
+            self::assertSame(ReceiptOutcome::Applied, $repo->apply($other));
         }
     }
 
-    public function testUpdate(): void
+    public function testRecoverGatewayOnlyWithVerifiedClientAndConcreteEvidence(): void
     {
-        // Arrange
-        $initialResult = $this->createResult('msg_789', Result\Status::Sent);
-        $serviceName = 'serviceNameTest';
-        $item = $this->repository->add($serviceName, $initialResult);
-        $newServiceName = 'serviceNameTestTwo';
-        $updatedResult = $this->createResult('msg_789', Result\Status::Delivered);
-
-        // Act
-        $updatedItem = $this->repository->update($item, $updatedResult, $newServiceName);
-
-        // Assert
-        $this->assertEquals($item->id(), $updatedItem->id());
-        $this->validateItem($updatedItem, $updatedResult, $newServiceName);
-        $this->assertGreaterThanOrEqual($item->at(), $updatedItem->at());
-        $this->assertGreaterThanOrEqual($item->updatedAt(), $updatedItem->updatedAt());
-
-        // Verify updated item can be retrieved
-        $retrievedById = $this->repository->getById($updatedItem->id());
-        $this->assertNotNull($retrievedById);
-        $this->assertEquals($updatedItem->id(), $retrievedById->id());
-        $this->assertEquals($updatedResult->status(), $retrievedById->result()->status());
-
-        $retrievedByResultId = $this->repository->getByResultId($serviceName, $updatedResult->messageId());
-        $this->assertNotNull($retrievedByResultId);
-        $this->assertEquals($updatedItem->id(), $retrievedByResultId->id());
-        $this->assertEquals($updatedResult->status(), $retrievedByResultId->result()->status());
+        $repo = $this->repository;
+        $this->submit(gateway: null, status: SubmissionStatus::Unknown);
+        $this->submit('b', 'taken');
+        foreach (
+            [
+            new Reference($this->scope, 'taken', 'client-a'),
+            new Reference($this->scope, 'taken', 'unknown'),
+            new Reference($this->scope, 'taken', recipientKey: 'unexpected'),
+            ] as $bad
+        ) {
+            self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($bad)));
+        }
+        $both = new Reference($this->scope, '00042', 'client-a');
+        $unknown = $this->report($both, 'u', DeliveryStatus::Unknown);
+        self::assertSame(ReceiptOutcome::Ignored, $repo->apply($unknown));
+        self::assertSame(ReceiptOutcome::Duplicate, $repo->apply($unknown));
+        self::assertNull($repo->get('a')->gatewayId);
+        self::assertSame(ReceiptOutcome::Applied, $repo->apply($this->report($both, 's', DeliveryStatus::Sent)));
+        self::assertSame('00042', $repo->get('a')->gatewayId);
+        self::assertNull($repo->get('a')->result->gatewayId);
+        self::assertSame(SubmissionStatus::Unknown, $repo->get('a')->result->status);
+        $wrong = new Reference($this->scope, '42', 'client-a');
+        self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($wrong, 'mismatch')));
+        $gateway = new Reference($this->scope, '00042');
+        self::assertSame(ReceiptOutcome::Applied, $repo->apply($this->report($gateway)));
     }
 
-    public function testBatchWithEmptyArray(): void
+    public function testBulkReceiverRequiredEvenWhileOtherResultsArePending(): void
     {
-        $serviceName = 'serviceNameEmpty';
-        $items = $this->repository->batch($serviceName, []);
-        $this->assertIsArray($items);
-        $this->assertEmpty($items);
+        $repo = $this->repository;
+        $id = '90000000000000000000001';
+        $repo->claim(new Request(
+            $this->scope,
+            'bulk',
+            new Attempt('a', $this->message, recipientKey: 'first'),
+            new Attempt('b', new Message('Hello', 'other'), recipientKey: 'second'),
+        ));
+        $repo->record(new SubmissionResult('a', SubmissionStatus::Accepted, $id));
+        $missing = $this->report(new Reference($this->scope, $id));
+        $event = $this->report(new Reference($this->scope, $id, recipientKey: 'second'));
+        self::assertSame(ReceiptOutcome::Ambiguous, $repo->apply($missing));
+        self::assertSame(ReceiptOutcome::Unmatched, $repo->apply($event));
+        $repo->record(new SubmissionResult('b', SubmissionStatus::Accepted, $id));
+        self::assertSame(ReceiptOutcome::Ambiguous, $repo->apply($missing));
+        self::assertSame(ReceiptOutcome::Applied, $repo->apply($event));
+        self::assertSame(DeliveryStatus::Unknown, $repo->get('a')->status());
+        self::assertSame(DeliveryStatus::Delivered, $repo->get('b')->status());
+        self::assertSame($id, $repo->get('b')->gatewayId);
     }
 
-    public function testUpdateNonExistentItem(): void
+    public function testMultipleMatchesAreNeverResolvedByRowOrder(): void
     {
-        // Arrange
-        $result = $this->createResult('msg_999');
-        $nonExistentItem = $this->createStub(ItemInterface::class);
-        $nonExistentItem->method('id')->willReturn(999999);
-
-        // Act & Assert
-        $this->expectException(\InvalidArgumentException::class);
-        $this->repository->update($nonExistentItem, $result);
+        $this->submit();
+        $ref = $this->submit('b');
+        $shared = new Reference($this->scope, 'gateway');
+        self::assertSame(ReceiptOutcome::Ambiguous, $this->repository->apply($this->report($shared)));
+        self::assertSame(ReceiptOutcome::Applied, $this->repository->apply($this->report($ref)));
+        self::assertSame(DeliveryStatus::Unknown, $this->repository->get('a')->status());
     }
 
-    protected function createResult(
-        string $messageId,
-        Result\Status $status = Result\Status::Sent
-    ): ResultInterface {
-        $message = $this->createStub(MessageInterface::class);
-        $message->method('getText')->willReturn('Test message');
-        $message->method('getRecipient')->willReturn('+1234567890');
-        $message->method('getOptions')->willReturn([]);
-
-        return new Result(
-            messageId: $messageId,
-            message: $message,
-            status: $status,
-            reason: null
-        );
+    public function testNegativeOutcomesAndSubmissionCompatibility(): void
+    {
+        $repo = $this->repository;
+        $ref = $this->submit(gateway: null, status: SubmissionStatus::Rejected);
+        self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($ref)));
+        $rejection = $this->report($ref, 'reject', DeliveryStatus::Rejected);
+        self::assertSame(ReceiptOutcome::Applied, $repo->apply($rejection));
+        $skipped = $this->submit('b', null, SubmissionStatus::NotSent);
+        self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($skipped, 'other')));
+        $pending = $this->submit('c');
+        self::assertSame(ReceiptOutcome::Applied, $repo->apply($this->report($pending, 'x', DeliveryStatus::Expired)));
+        foreach ([DeliveryStatus::Undelivered, DeliveryStatus::Delivered, DeliveryStatus::Read] as $status) {
+            self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($pending, $status->value, $status)));
+        }
+        self::assertSame(DeliveryStatus::Expired, $repo->get('c')->status());
     }
 
-    protected function validateItem(ItemInterface $item, ResultInterface $result, string $serviceName): void
+    public function testProgressionAndReadBeforeDelivery(): void
     {
-        $this->assertGreaterThan(-1, $item->id());
-        $this->assertEquals($serviceName, $item->serviceName());
-        $this->assertEquals($result->messageId(), $item->result()->messageId());
-        $this->assertEquals($result->status(), $item->result()->status());
-        $this->assertEquals($result->reason(), $item->result()->reason());
-        $this->assertEquals(
-            $result->message()->getText(),
-            $item->result()->message()->getText()
-        );
-        $this->assertEquals(
-            $result->message()->getRecipient(),
-            $item->result()->message()->getRecipient()
-        );
-        $this->assertEquals(
-            $result->message()->getOptions(),
-            $item->result()->message()->getOptions()
-        );
-        $this->assertInstanceOf(\DateTimeInterface::class, $item->at());
-        $this->assertInstanceOf(\DateTimeInterface::class, $item->updatedAt());
+        $ref = $this->submit();
+        $repo = $this->repository;
+        $pending = [DeliveryStatus::Queued, DeliveryStatus::Accepted, DeliveryStatus::Sent, DeliveryStatus::Partial];
+        foreach ($pending as $step) {
+            self::assertSame(ReceiptOutcome::Applied, $repo->apply($this->report($ref, $step->value, $step)));
+        }
+        $read = $this->report($ref, 'read', DeliveryStatus::Read, '2026-01-01T10:01:00+02:00');
+        self::assertSame(ReceiptOutcome::Applied, $repo->apply($read));
+        self::assertNull($repo->get('a')->deliveredAt);
+        $late = $this->report($ref, 'late', DeliveryStatus::Delivered, '2026-01-01T08:02:00Z');
+        self::assertSame(ReceiptOutcome::Conflict, $repo->apply($late));
+        $delivered = $this->report($ref, 'dlr', DeliveryStatus::Delivered, '2026-01-01T08:00:00Z');
+        self::assertSame(ReceiptOutcome::Applied, $repo->apply($delivered));
+        self::assertSame(ReceiptOutcome::Ignored, $repo->apply($this->report($ref, 'poll', DeliveryStatus::Sent)));
+        $item = $repo->get('a');
+        self::assertSame(DeliveryStatus::Read, $item->status());
+        self::assertEquals($read->occurredAt, $item->readAt);
+        self::assertEquals($delivered->occurredAt, $item->deliveredAt);
+        self::assertSame('read', $item->receipt->eventId);
     }
 }

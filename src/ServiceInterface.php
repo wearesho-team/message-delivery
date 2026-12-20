@@ -1,22 +1,23 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Wearesho\Delivery;
 
-use Wearesho\Delivery;
-
-/**
- * Interface ServiceInterface
- * @package Wearesho\Delivery
- */
-interface ServiceInterface
+interface ServiceInterface extends ScopedInterface
 {
-    public function name(): string;
-
     public function balance(): BalanceInterface;
 
     /**
-     * @param Delivery\MessageInterface $message
-     * @throws Delivery\Exception
+     * Pure preflight of scope, normalized keys, options and wire limits.
+     * @throws \InvalidArgumentException
      */
-    public function send(Delivery\MessageInterface $message): ResultInterface;
+    public function validate(Request $request): void;
+
+    /**
+     * Validate eagerly, then send exactly one request. Results may arrive in any order.
+     * @return iterable<SubmissionResult> One per attempt, identified by attemptId.
+     * @throws Exception On transport failure. Never assume a retry is safe.
+     */
+    public function submit(Request $request): iterable;
 }

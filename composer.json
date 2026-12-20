@@ -15,8 +15,7 @@
   ],
   "minimum-stability": "stable",
   "require": {
-    "php": ">=8.4",
-    "nesbot/carbon": "^3.8"
+    "php": ">=8.4"
   },
   "autoload": {
     "psr-4": {
@@ -43,8 +42,8 @@
     "cover-xml": "./vendor/bin/phpunit --coverage-clover ./coverage.xml"
   },
   "suggest": {
-    "wearesho-team/yii2-message-delivery": "Yii2 implementation of Delivery\\RepositoryInterface",
-    "wearesho-team/alphasms-message-delivery": "AlphaSMS Delivery\\Service integration",
-    "wearesho-team/turbosms-message-delivery": "TurboSMS Delivery\\Service integration"
+    "wearesho-team/yii2-message-delivery": "Yii2 history integration (requires a 3.x-compatible adapter)",
+    "wearesho-team/alphasms-message-delivery": "AlphaSMS integration (requires a 3.x-compatible adapter)",
+    "wearesho-team/turbosms-message-delivery": "TurboSMS integration (requires a 3.x-compatible adapter)"
   }
 }
