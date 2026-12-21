@@ -120,6 +120,24 @@ final class SenderTest extends TestCase
         }
     }
 
+    public function testDomainChangesDuringPlanningCannotMutateTheSnapshot(): void
+    {
+        $text = 'original';
+        $message = $this->createStub(D\MessageInterface::class);
+        $message->method('getText')->willReturnCallback(static function () use (&$text) {
+            return $text;
+        });
+        $message->method('getRecipient')->willReturn('+12025550101');
+        $message->method('getOptions')->willReturn([]);
+        $adapter = $this->adapter(function ($attempts) use (&$text) {
+            $text = 'changed';
+            return [new D\Request($this->scope, 'r', ...$attempts)];
+        }, static fn() => []);
+        $result = (new D\Sender($adapter, $this->repo))->send($message);
+        self::assertSame('changed', $message->getText());
+        self::assertSame('original', $this->repo->get($result->attemptId)->attempt->message->getText());
+    }
+
     public function testStorageFailureDoesNotTriggerRecoveryReads(): void
     {
         $repo = $this->createMock(D\History\RepositoryInterface::class);

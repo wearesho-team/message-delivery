@@ -47,6 +47,9 @@ final class StatusTest extends TestCase
             [
             fn() => $item->withResult($result),
             fn() => new D\History\Item($scope, 'r', $attempt, null, $result),
+            fn() => new D\History\Item($scope, 'r', $attempt, null, receivedAt: new \DateTimeImmutable()),
+            fn() => new D\History\Item($scope, 'r', $attempt, null, deliveredAt: new \DateTimeImmutable()),
+            fn() => new D\History\Item($scope, 'r', $attempt, null, readAt: new \DateTimeImmutable()),
             fn() => new D\DispatchResult('a', D\Status::Accepted),
             fn() => new D\DispatchResult('a', D\Status::Queued, $result),
             fn() => new D\DispatchResult('b', D\Status::Accepted, $result),
@@ -60,6 +63,32 @@ final class StatusTest extends TestCase
                 self::assertNotSame('', $error->getMessage());
             }
         }
+    }
+
+    public function testInitialQueueAndReentrantDrain(): void
+    {
+        $event = D\StatusChanged::between('a', null, D\Status::Queued);
+        self::assertNull($event->previous);
+        self::assertSame(D\Status::Queued, $event->current);
+        $repo = new D\History\MemoryRepository();
+        $result = (new D\Sender(new D\StubService(), $repo))->send(new D\Message('Hello', 'recipient'));
+        $ref = new D\Reference($repo->get($result->attemptId)->scope, $result->submission->gatewayId);
+        foreach (['first' => null, 'second' => new \DateTimeImmutable()] as $id => $time) {
+            $report = new D\DeliveryReceipt($ref, $id, D\DeliveryStatus::Delivered, 'DELIVRD', $time);
+            self::assertSame(D\History\ReceiptOutcome::Applied, $repo->apply($report));
+        }
+        $nested = $this->createStub(EventDispatcherInterface::class);
+        $nested->method('dispatch')->willReturnCallback(fn() => $repo->dispatchEvents($nested));
+        try {
+            $repo->dispatchEvents($nested);
+            self::fail('Recursive drain');
+        } catch (\LogicException $error) {
+            self::assertSame('Already dispatching events', $error->getMessage());
+        }
+        $dispatcher = $this->createMock(EventDispatcherInterface::class);
+        $dispatcher->expects(self::exactly(3))->method('dispatch')->willReturnArgument(0);
+        $repo->dispatchEvents($dispatcher);
+        self::assertNotNull($repo->get($result->attemptId)->deliveredAt);
     }
 
     public function testDeliveryAfterUnknownAndRetryWithStableIds(): void

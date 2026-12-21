@@ -30,8 +30,9 @@ final readonly class Item
         public ?DateTimeImmutable $deliveredAt = null,
         public ?DateTimeImmutable $readAt = null,
     ) {
+        $hasReport = $receipt !== null || $receivedAt !== null || $deliveredAt !== null || $readAt !== null;
         if (
-            ($result === null && ($receipt !== null || $recordedAt !== null || $gatewayId !== null))
+            ($result === null && ($hasReport || $recordedAt !== null || $gatewayId !== null))
             || ($result !== null && ($claimedAt === null || $result->attemptId !== $attempt->id))
         ) {
             throw new \InvalidArgumentException('Inconsistent attempt snapshot');
