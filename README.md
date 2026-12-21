@@ -4,74 +4,171 @@
 [![PHP Composer](https://github.com/wearesho-team/message-delivery/actions/workflows/php.yml/badge.svg?branch=master)](https://github.com/wearesho-team/message-delivery/actions/workflows/php.yml)
 [![codecov](https://codecov.io/gh/wearesho-team/message-delivery/branch/master/graph/badge.svg)](https://codecov.io/gh/wearesho-team/message-delivery)
 
-This repository includes standard interfaces and implementations
-for simple message sending.
+PHP 8.4+ contracts for sending messages and tracking delivery. One request represents
+one wire operation. Each recipient gets its own attempt, even if the gateway returns
+one ID for the entire batch.
 
-Compatibility: tested on PHP 8.4, PHP 8.5
+3.0 is under development. See the [upgrade guide](UPGRADE.md) before changing
+Composer constraints. Existing 2.x adapters need a compatible release.
 
-## Installation
-```bash
-composer require wearesho-team/message-delivery:^2.4
-```
+## Send a message
 
-## Contents
-
-### Interfaces
-- [ServiceInterface](./src/ServiceInterface.php) - message delivery service: `name()`, `balance()` and `send()`.
-- [Batch\ServiceInterface](./src/Batch/ServiceInterface.php) - extends
-[ServiceInterface](./src/ServiceInterface.php) with `batch()` for sending several messages.
-- [MessageInterface](./src/MessageInterface.php) - message entity that includes
-`recipient`, `text` and `options` fields. Known option keys are listed in [Options](./src/Options.php)
-(sender name, channel, TTL).
-- [ResultInterface](./src/ResultInterface.php) - result of sending a message: message id, message,
-[status](./src/Result/Status.php) and reason.
-- [BalanceInterface](./src/BalanceInterface.php) - service balance with `amount` and `currency`.
-- [History\RepositoryInterface](./src/History/RepositoryInterface.php) - stores the history of sent messages
-as [History\ItemInterface](./src/History/ItemInterface.php) entries.
-- [Exception](./src/Exception.php) - exception thrown by
-[ServiceInterface](./src/ServiceInterface.php) implementations if a message can not be sent.
-
-### Implementations
-- [Message](./src/Message.php), [Result](./src/Result.php), [Balance](./src/Balance.php)
-(with [BalanceTrait](./src/BalanceTrait.php)) and [History\Item](./src/History/Item.php) - entities.
-- [Batch\Service](./src/Batch/Service.php) - wraps any [ServiceInterface](./src/ServiceInterface.php)
-and sends batches message by message (see also [Batch\ServiceTrait](./src/Batch/ServiceTrait.php)).
-- [History\Service](./src/History/Service.php) - decorates a batch service and stores every result
-in a [History\RepositoryInterface](./src/History/RepositoryInterface.php).
-- [History\MemoryRepository](./src/History/MemoryRepository.php) - stores the history in memory.
-Created for test purposes.
-- [StubService](./src/StubService.php) - simple [Batch\ServiceInterface](./src/Batch/ServiceInterface.php)
-implementation that sends nothing and returns a `Delivered` result for every message. Created for test purposes.
-- [Test\History\RepositoryTest](./src/Test/History/RepositoryTest.php) - abstract PHPUnit test case
-for [History\RepositoryInterface](./src/History/RepositoryInterface.php) implementations.
-
-### Example
+Bind `SenderInterface` to a configured sender. To switch SMS providers change
+that binding. The offline example uses the same calls as a real adapter.
 
 ```php
 <?php
 
-require_once './vendor/autoload.php';
+require 'vendor/autoload.php';
 
-use Wearesho\Delivery;
+use Wearesho\Delivery as D;
 
-$service = new Delivery\StubService();
-$message = new Delivery\Message(
-    text: 'hello',
-    recipient: 'world'
-);
+$history = new D\History\MemoryRepository();
+$sender = new D\Sender(new D\StubService(), $history);
+$message1 = new D\Message('One', '+12025550101');
+$message2 = new D\Message('Two', '+12025550102');
 
-$result = $service->send($message);
+$result = $sender->send(new D\Message('Hello', '+12025550101'));
+$results = $sender->batch([$message1, $message2]);
+assert($result->status === D\Status::Accepted);
+assert($result->status->stage() === D\Stage::Submission);
+$latest = $history->get($result->attemptId)->dispatch();
+assert(!$latest->status->isDelivered());
 ```
 
-## Integrations
-- [wearesho-team/yii2-message-delivery](https://github.com/wearesho-team/yii2-message-delivery) - Delivery\RepositoryInterface implementation,
-Delivery\ServiceInterface implementation using async queue
-- [wearesho-team/alphasms-message-delivery](https://github.com/wearesho-team/alphasms-message-delivery) - [AlphaSMS](https://alphasms.ua) integration
-- [wearesho-team/telegram-message-delivery](https://github.com/wearesho-team/telegram-message-delivery) - Telegram bot integration implemented in
-[irazasyed/telegram-bot-sdk](https://github.com/irazasyed/telegram-bot-sdk)
+A batch returns one immutable snapshot per input in iteration order. A queued
+implementation returns Queued on admission. Reread history for later transitions.
+Use a trusted account configuration and check scope and authorization before
+exposing an attempt. A fresh call allocates fresh IDs. Never automatically repeat
+an uncertain send. See [migration and errors](UPGRADE.md#ordinary-sms).
 
-## Authors
-- [Alexander <horat1us> Letnikow](mailto:reclamme@gmail.com)
+## Low-level submission and reports
 
-## License
-[MIT](./LICENSE) 
+This example uses an offline adapter and in-memory history. Replace them with an
+account-bound adapter and durable repository for real sends.
+
+```php
+<?php
+
+require 'vendor/autoload.php';
+
+use Wearesho\Delivery as D;
+
+$history = new D\History\MemoryRepository();
+$sender = new D\History\Service(new D\StubService(), $history);
+$request = new D\Request(
+    $sender->scope(),
+    'request-1',
+    new D\Attempt('attempt-1', new D\Message('Hello', 'recipient')),
+);
+[$result] = $sender->submit($request);
+assert($result->isAccepted());
+assert(!$history->get('attempt-1')->status()->isDelivered());
+
+$report = new D\DeliveryReceipt(
+    new D\Reference($sender->scope(), $result->gatewayId),
+    'hook:event-1',
+    D\DeliveryStatus::Delivered,
+    'DELIVRD',
+    new DateTimeImmutable('2026-01-02T10:00:00Z'),
+    channel: 'sms',
+);
+$outcome = $history->apply($report);
+assert($outcome === D\History\ReceiptOutcome::Applied);
+assert($history->get('attempt-1')->status()->isDelivered());
+```
+
+- [ServiceInterface](src/ServiceInterface.php) validates and submits to one provider
+  and account. A [Scope](src/Scope.php) uses stable, non-secret aliases.
+- [History\Service](src/History/Service.php) claims the whole request before I/O,
+  records results as they arrive, then returns a list in input order.
+  Direct adapter callers must drain the iterable and provide their own persistence.
+- [StatusProviderInterface](src/StatusProviderInterface.php) and
+  [WebhookParserInterface](src/WebhookParserInterface.php) are independent optional
+  capabilities. Use the configured adapter for them. The history decorator only sends.
+- [History\Item](src/History/Item.php) keeps the submission snapshot, effective
+  gateway ID, current receipt and delivery/read times. A null claim time means
+  Queued. A claim with no result is Processing. Use the effective status below.
+- [Provider examples](UPGRADE.md#provider-examples) cover AlphaSMS, TurboSMS and Termii.
+  The [executable fixtures](tests/ProviderExamplesTest.php) use synthetic data.
+
+## Effective status
+
+Only `Status::stage()` defines the stage. Delivery evidence can skip intermediate
+states. Read implies delivery. A late report can resolve an Unknown submission
+while the original result remains available in history.
+
+| Stage | Status |
+|---|---|
+| Dispatch | Queued, Processing, NotSent (proven local non-send) |
+| Submission | Accepted, Rejected, Unknown |
+| Delivery | ProviderQueued, ProviderAccepted, ProviderRejected, ProviderCancelled, Sent, Partial, Delivered, Read, Expired, Undelivered, Failed |
+
+Each effective change, including the first state, produces a [StatusChanged](src/StatusChanged.php)
+event. The reference repository buffers events. Call `$history->dispatchEvents($dispatcher)`
+with a [PSR-14](https://www.php-fig.org/psr/psr-14/) dispatcher to drain them
+synchronously. Listener failures leave the failed event at the head. Deduplicate
+side effects by event ID, including retries after partial listener failure.
+Durable implementations must persist transitions in the same transaction as the
+state change, then publish after commit. Event time is the local transition time.
+Provider time belongs to the receipt. Duplicate, regressive and timestamp-only
+reports produce no additional status events.
+
+## Consume reports
+
+Select the account from trusted configuration. Authenticate the exact bytes before
+decoding a callback. Parse once and durably capture every normalized event before
+acknowledging the provider. Keep a replayable inbox for events that precede an ID
+binding. Store only safe codes and aliases in the report.
+
+```php
+/** @var D\WebhookParserInterface $parser */
+$receipts = $parser->parse($body, $headers);
+foreach ($receipts as $receipt) {
+    $parser->scope()->assertMatches($receipt->reference->scope);
+    $outcome = $history->apply($receipt);
+    // Persist the outcome alongside the event in your inbox.
+}
+```
+
+A lookup can return useful reports before encountering an inaccessible ID. Process
+them incrementally. A transport or lookup error leaves delivery unconfirmed.
+
+```php
+/** @var D\StatusProviderInterface $provider */
+try {
+    foreach ($provider->lookup(...$references) as $receipt) {
+        $provider->scope()->assertMatches($receipt->reference->scope);
+        $outcome = $history->apply($receipt);
+        // Handle unresolved outcomes exactly as for callbacks.
+    }
+} catch (D\LookupException $error) {
+    $unresolved = $error->failed;
+    // Investigate or reconcile only these references.
+}
+```
+
+| Outcome | Meaning |
+|---|---|
+| Applied | State, timestamp or binding advanced |
+| Ignored | Valid event supplied no stronger evidence |
+| Duplicate | Already consumed the same scoped event and facts |
+| Unmatched | No recorded result yet, or no known ID. Retain for reconciliation |
+| Ambiguous | Missing required receiver or several possible attempts. Resolve before replay |
+| Conflict | Inconsistent identifiers, event reuse or incompatible evidence. Inspect separately |
+
+`ProviderQueued → ProviderAccepted → Sent → Partial` describes increasing pending evidence.
+A report may skip steps. Delivered and Read are positive terminal outcomes.
+Expired, Undelivered, Rejected, Failed and Cancelled are negative terminal outcomes.
+A different terminal conflicts except for Delivered and Read, which are compatible.
+Read confirms delivery without supplying its time. Late Delivered can fill that gap.
+Repeated states may fill a missing time. The first known time is preserved.
+
+## Checks
+
+Run `composer install`, `composer lint` and `composer test`. Use `composer cover-xml`
+with a coverage driver. Database adapters can extend
+[Test\History\RepositoryTest](src/Test/History/RepositoryTest.php) in their own test
+suite and supply an empty repository per test.
+
+[MIT license](LICENSE)

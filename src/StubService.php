@@ -4,38 +4,43 @@ declare(strict_types=1);
 
 namespace Wearesho\Delivery;
 
-use Wearesho\Delivery;
-
-class StubService implements Batch\ServiceInterface
+/** Offline test double. Delivery still requires an explicit receipt. */
+final readonly class StubService implements RequestPlannerInterface
 {
-    public function name(): string
+    public function __construct(private Scope $scope = new Scope('stub', 'default'))
     {
-        return "stub";
+    }
+
+    public function scope(): Scope
+    {
+        return $this->scope;
     }
 
     public function balance(): BalanceInterface
     {
-        return new Balance(0, "USD");
+        return new Balance(0, 'USD');
     }
 
-    public function batch(iterable $messages): iterable
+    public function planRequests(array $attempts): array
     {
-        foreach ($messages as $message) {
-            yield $this->createResult($message);
-        }
+        return $attempts ? [new Request($this->scope, Plan::id(), ...$attempts)] : [];
     }
 
-    public function send(MessageInterface $message): ResultInterface
+    public function validate(Request $request): void
     {
-        return $this->createResult($message);
+        $this->scope->assertMatches($request->scope);
     }
 
-    private function createResult(MessageInterface $message): ResultInterface
+    public function submit(Request $request): array
     {
-        return new Result(
-            messageId: uniqid('stub_', more_entropy: true),
-            message: $message,
-            status: Result\Status::Delivered,
+        $this->validate($request);
+        return array_map(
+            static fn(Attempt $attempt) => new SubmissionResult(
+                $attempt->id,
+                SubmissionStatus::Accepted,
+                'stub-' . $attempt->id,
+            ),
+            $request->attempts,
         );
     }
 }

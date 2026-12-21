@@ -4,149 +4,143 @@ declare(strict_types=1);
 
 namespace Wearesho\Delivery\Tests\History;
 
-use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\TestCase;
-use PHPUnit\Framework\MockObject\MockObject;
-use PHPUnit\Framework\MockObject\Stub;
-use Wearesho\Delivery;
+use Wearesho\Delivery as D;
+use Wearesho\Delivery\History\MemoryRepository;
+use Wearesho\Delivery\History\Service;
 
-class ServiceTest extends TestCase
+final class ServiceTest extends TestCase
 {
-    private Delivery\ServiceInterface&MockObject $baseServiceMock;
-    private Delivery\History\RepositoryInterface&MockObject $repositoryMock;
-    private Delivery\History\Service $historyService;
-    private Delivery\BalanceInterface&Stub $balanceMock;
+    private MemoryRepository $repo;
+    private D\Request $request;
+    private D\Scope $scope;
 
     protected function setUp(): void
     {
-        parent::setUp();
-
-        $this->balanceMock = $this->createStub(Delivery\BalanceInterface::class);
-
-        $this->baseServiceMock = $this->createMock(Delivery\Batch\ServiceInterface::class);
-        $this->baseServiceMock->method('name')->willReturn('TestService');
-        $this->baseServiceMock->method('balance')->willReturn($this->balanceMock);
-
-        $this->repositoryMock = $this->createMock(Delivery\History\RepositoryInterface::class);
-
-        $this->historyService = new Delivery\History\Service(
-            $this->baseServiceMock,
-            $this->repositoryMock
+        $this->repo = new MemoryRepository();
+        $this->scope = new D\Scope('example', 'primary');
+        $this->request = new D\Request(
+            $this->scope,
+            'request',
+            new D\Attempt('01', new D\Message('Hi', 'first')),
+            new D\Attempt('1', new D\Message('Hi', 'second')),
+            new D\Attempt('3', new D\Message('Hi', 'third')),
         );
     }
 
-    #[AllowMockObjectsWithoutExpectations]
-    public function testName(): void
+    private function service(callable $submit): Service
     {
-        $this->assertEquals('TestService', $this->historyService->name());
+        $adapter = $this->createStub(D\ServiceInterface::class);
+        $adapter->method('scope')->willReturn($this->scope);
+        $adapter->method('submit')->willReturnCallback($submit);
+        return new Service($adapter, $this->repo);
     }
 
-    #[AllowMockObjectsWithoutExpectations]
-    public function testBalance(): void
+    public function testDrainsOutOfOrderResponseAndFillsMissingBeforeConsumerStops(): void
     {
-        $this->assertSame($this->balanceMock, $this->historyService->balance());
+        $service = $this->service(function (): iterable {
+            self::assertNull($this->repo->get('01')->result);
+            self::assertSame('request', $this->repo->get('3')->requestId);
+            yield new D\SubmissionResult('1', D\SubmissionStatus::Rejected, reason: 'invalid');
+            self::assertSame('invalid', $this->repo->get('1')->result->reason);
+            yield new D\SubmissionResult('01', D\SubmissionStatus::Accepted, '007');
+        });
+        $results = $service->submit($this->request);
+        self::assertSame(['01', '1', '3'], array_column($results, 'attemptId'));
+        self::assertTrue($results[0]->isAccepted());
+        self::assertNull($results[1]->gatewayId);
+        self::assertSame(D\SubmissionStatus::Unknown, $this->repo->get('3')->result->status);
+        self::assertSame('007', $this->repo->get('01')->gatewayId);
     }
 
-    public function testSend(): void
+    public function testExceptionBeforeAndDuringIteration(): void
     {
-        // Arrange
-        $message = $this->createStub(Delivery\MessageInterface::class);
-        $result = $this->createStub(Delivery\ResultInterface::class);
-        $historyItem = $this->createStub(Delivery\History\ItemInterface::class);
-
-        $this->baseServiceMock
-            ->expects($this->once())
-            ->method('send')
-            ->with($message)
-            ->willReturn($result);
-
-        $this->repositoryMock
-            ->expects($this->once())
-            ->method('add')
-            ->with('TestService', $result)
-            ->willReturn($historyItem);
-
-        // Act
-        $sendResult = $this->historyService->send($message);
-
-        // Assert
-        $this->assertSame($result, $sendResult);
+        foreach ([false, true] as $partial) {
+            $this->repo = new MemoryRepository();
+            $stream = static function (): iterable {
+                yield new D\SubmissionResult('01', D\SubmissionStatus::Accepted, 'a');
+                throw new D\Exception('timeout');
+            };
+            $service = $this->service(static fn() => $partial ? $stream() : throw new D\Exception('timeout'));
+            try {
+                $service->submit($this->request);
+                self::fail('Exception swallowed');
+            } catch (D\Exception $error) {
+                self::assertSame('timeout', $error->getMessage());
+            }
+            self::assertSame($partial, $this->repo->get('01')->result->isAccepted());
+            self::assertSame(D\SubmissionStatus::Unknown, $this->repo->get('1')->result->status);
+            self::assertSame(D\SubmissionStatus::Unknown, $this->repo->get('3')->result->status);
+        }
     }
 
-    public function testBatch(): void
+    public function testInvalidResultsNeverOverwriteAcceptedAttempts(): void
     {
-        // Arrange
-        $messages = [
-            $this->createStub(Delivery\MessageInterface::class),
-            $this->createStub(Delivery\MessageInterface::class),
-        ];
-
-        $results = [
-            $this->createStub(Delivery\ResultInterface::class),
-            $this->createStub(Delivery\ResultInterface::class),
-        ];
-
-        $historyItems = [
-            $this->createStub(Delivery\History\ItemInterface::class),
-            $this->createStub(Delivery\History\ItemInterface::class),
-        ];
-
-        $this->baseServiceMock
-            ->expects($this->once())
-            ->method('batch')
-            ->with($messages)
-            ->willReturn($results);
-
-        $this->repositoryMock
-            ->expects($this->once())
-            ->method('batch')
-            ->with('TestService', $results)
-            ->willReturn($historyItems);
-
-        // Act
-        $batchResults = iterator_to_array($this->historyService->batch($messages));
-
-        // Assert
-        $this->assertEquals($results, $batchResults);
+        foreach (['01', 'foreign', null] as $invalid) {
+            $this->repo = new MemoryRepository();
+            $service = $this->service(static function () use ($invalid): iterable {
+                yield new D\SubmissionResult('01', D\SubmissionStatus::Accepted, 'a');
+                yield $invalid === null ? null : new D\SubmissionResult($invalid, D\SubmissionStatus::Rejected);
+            });
+            try {
+                $service->submit($this->request);
+                self::fail('Invalid result accepted');
+            } catch (\UnexpectedValueException) {
+                self::assertTrue($this->repo->get('01')->result->isAccepted());
+                self::assertSame(D\SubmissionStatus::Unknown, $this->repo->get('1')->result->status);
+                self::assertNull($this->repo->get('foreign'));
+            }
+        }
     }
 
-    public function testBatchWithEmptyMessages(): void
+    public function testWrongScopeOrInvalidInputDoesNotClaimOrSend(): void
     {
-        // Arrange
-        $this->baseServiceMock
-            ->expects($this->once())
-            ->method('batch')
-            ->with([])
-            ->willReturn([]);
-
-        $this->repositoryMock
-            ->expects($this->never())
-            ->method('batch');
-
-        // Act
-        $results = iterator_to_array($this->historyService->batch([]));
-
-        // Assert
-        $this->assertEmpty($results);
+        $adapter = $this->createMock(D\ServiceInterface::class);
+        $adapter->method('scope')->willReturn($this->scope);
+        $adapter->expects(self::never())->method('submit');
+        $adapter->expects(self::once())->method('validate')->willThrowException(new \InvalidArgumentException());
+        $service = new Service($adapter, $this->repo);
+        $other = new D\Request(new D\Scope('example', 'secondary'), 'other', ...$this->request->attempts);
+        foreach ([$other, $this->request] as $request) {
+            try {
+                $service->submit($request);
+                self::fail('Invalid request accepted');
+            } catch (\InvalidArgumentException) {
+                self::assertNull($this->repo->get('01'));
+            }
+        }
     }
 
-    public function testBatchWithException(): void
+    public function testDuplicateClaimPreventsRepeatTransport(): void
     {
-        // Arrange
-        $messages = [$this->createStub(Delivery\MessageInterface::class)];
-        $exception = new \Exception('Test exception');
+        $adapter = $this->createMock(D\ServiceInterface::class);
+        $adapter->method('scope')->willReturn($this->scope);
+        $adapter->expects(self::once())->method('submit')->willReturn([]);
+        $service = new Service($adapter, $this->repo);
+        $service->submit($this->request);
+        $this->expectException(D\DuplicateClaimException::class);
+        $service->submit($this->request);
+    }
 
-        $this->baseServiceMock
-            ->expects($this->once())
-            ->method('batch')
-            ->willThrowException($exception);
+    public function testStorageFailureStopsWritesAndSurfacesOriginalError(): void
+    {
+        $storage = $this->createMock(D\History\RepositoryInterface::class);
+        $failure = new \RuntimeException('write failed');
+        $storage->expects(self::once())->method('record')->willThrowException($failure);
+        $service = new Service(new D\StubService($this->scope), $storage);
+        try {
+            $service->submit($this->request);
+            self::fail('Storage error swallowed');
+        } catch (\RuntimeException $error) {
+            self::assertSame($failure, $error);
+        }
+    }
 
-        $this->repositoryMock
-            ->expects($this->never())
-            ->method('batch');
-
-        // Act & Assert
-        $this->expectException(\Exception::class);
-        iterator_to_array($this->historyService->batch($messages));
+    public function testStubSendsWithoutInventingDelivery(): void
+    {
+        $service = new Service(new D\StubService($this->scope), $this->repo);
+        self::assertSame(0.0, $service->balance()->getAmount());
+        self::assertSame('stub-01', $service->submit($this->request)[0]->gatewayId);
+        self::assertSame(D\Status::Accepted, $this->repo->get('01')->status());
     }
 }
