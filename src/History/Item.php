@@ -8,18 +8,20 @@ use DateTimeImmutable;
 use Wearesho\Delivery\Attempt;
 use Wearesho\Delivery\DeliveryReceipt;
 use Wearesho\Delivery\DeliveryStatus;
+use Wearesho\Delivery\DispatchResult;
 use Wearesho\Delivery\Scope;
+use Wearesho\Delivery\Status;
 use Wearesho\Delivery\SubmissionResult;
 use Wearesho\Delivery\SubmissionStatus;
 
-/** Immutable attempt snapshot. A null result is an unresolved claim. */
+/** Immutable attempt snapshot. A null claim time marks queued work. */
 final readonly class Item
 {
     public function __construct(
         public Scope $scope,
         public string $requestId,
         public Attempt $attempt,
-        public DateTimeImmutable $claimedAt = new DateTimeImmutable(),
+        public ?DateTimeImmutable $claimedAt = new DateTimeImmutable(),
         public ?SubmissionResult $result = null,
         public ?DateTimeImmutable $recordedAt = null,
         public ?string $gatewayId = null,
@@ -28,11 +30,30 @@ final readonly class Item
         public ?DateTimeImmutable $deliveredAt = null,
         public ?DateTimeImmutable $readAt = null,
     ) {
+        if (
+            ($result === null && ($receipt !== null || $recordedAt !== null || $gatewayId !== null))
+            || ($result !== null && ($claimedAt === null || $result->attemptId !== $attempt->id))
+        ) {
+            throw new \InvalidArgumentException('Inconsistent attempt snapshot');
+        }
+    }
+
+    public function status(): Status
+    {
+        if ($this->result === null) {
+            return $this->claimedAt === null ? Status::Queued : Status::Processing;
+        }
+        return Status::fromEvidence($this->result, $this->receipt);
+    }
+
+    public function dispatch(): DispatchResult
+    {
+        return new DispatchResult($this->attempt->id, $this->status(), $this->result);
     }
 
     public function withResult(SubmissionResult $result): self
     {
-        if ($this->result !== null || $result->attemptId !== $this->attempt->id) {
+        if ($this->claimedAt === null || $this->result !== null || $result->attemptId !== $this->attempt->id) {
             throw new \LogicException('Expected an unresolved claim for this attempt');
         }
         return new self(
@@ -46,7 +67,7 @@ final readonly class Item
         );
     }
 
-    public function status(): DeliveryStatus
+    private function deliveryStatus(): DeliveryStatus
     {
         return $this->receipt?->status ?? DeliveryStatus::Unknown;
     }
@@ -71,7 +92,7 @@ final readonly class Item
             return ReceiptOutcome::Conflict;
         }
 
-        $current = $this->status();
+        $current = $this->deliveryStatus();
         if (
             $current->pendingRank() === null && $next->pendingRank() === null
             && $current !== $next && !($current->isDelivered() && $next->isDelivered())
@@ -120,7 +141,7 @@ final readonly class Item
 
     private function advances(DeliveryReceipt $report): bool
     {
-        $current = $this->status();
+        $current = $this->deliveryStatus();
         if ($report->status === $current) {
             return $this->receipt->occurredAt === null && $report->occurredAt !== null;
         }

@@ -111,8 +111,8 @@ final class ProviderExamplesTest extends TestCase
             $event['status'],
         );
         self::assertSame(ReceiptOutcome::Applied, $repo->apply($report));
-        self::assertSame(D\DeliveryStatus::Unknown, $repo->get('t1')->status());
-        self::assertSame(D\DeliveryStatus::Sent, $repo->get('t2')->status());
+        self::assertSame(D\Status::Accepted, $repo->get('t1')->status());
+        self::assertSame(D\Status::Sent, $repo->get('t2')->status());
         self::assertNull($repo->get('t2')->deliveredAt);
     }
 }

@@ -15,6 +15,7 @@ use Wearesho\Delivery\Message;
 use Wearesho\Delivery\Reference;
 use Wearesho\Delivery\Request;
 use Wearesho\Delivery\Scope;
+use Wearesho\Delivery\Status;
 use Wearesho\Delivery\SubmissionResult;
 use Wearesho\Delivery\SubmissionStatus;
 
@@ -114,7 +115,7 @@ abstract class RepositoryTest extends TestCase
         self::assertSame(ReceiptOutcome::Duplicate, $repo->apply($this->report($ref)));
         self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($ref, 'event', DeliveryStatus::Read)));
         self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report(new Reference($this->scope, '1'))));
-        self::assertSame(DeliveryStatus::Delivered, $repo->get('a')->status());
+        self::assertSame(Status::Delivered, $repo->get('a')->status());
 
         foreach ([new Scope('example', 'other'), new Scope('other', 'primary')] as $i => $scope) {
             $other = $this->report(new Reference($scope, '001'));
@@ -171,8 +172,8 @@ abstract class RepositoryTest extends TestCase
         $repo->record(new SubmissionResult('b', SubmissionStatus::Accepted, $id));
         self::assertSame(ReceiptOutcome::Ambiguous, $repo->apply($missing));
         self::assertSame(ReceiptOutcome::Applied, $repo->apply($event));
-        self::assertSame(DeliveryStatus::Unknown, $repo->get('a')->status());
-        self::assertSame(DeliveryStatus::Delivered, $repo->get('b')->status());
+        self::assertSame(Status::Accepted, $repo->get('a')->status());
+        self::assertSame(Status::Delivered, $repo->get('b')->status());
         self::assertSame($id, $repo->get('b')->gatewayId);
     }
 
@@ -202,7 +203,7 @@ abstract class RepositoryTest extends TestCase
         self::assertSame(ReceiptOutcome::Unmatched, $repo->apply($sibling));
         $repo->record(new SubmissionResult('b', SubmissionStatus::Accepted, 'shared'));
         self::assertSame(ReceiptOutcome::Applied, $repo->apply($sibling));
-        self::assertSame(DeliveryStatus::Unknown, $repo->get('a')->status());
+        self::assertSame(Status::Accepted, $repo->get('a')->status());
         self::assertNull($repo->get('unresolved')->result);
     }
 
@@ -226,7 +227,7 @@ abstract class RepositoryTest extends TestCase
         $shared = new Reference($this->scope, 'gateway');
         self::assertSame(ReceiptOutcome::Ambiguous, $this->repository->apply($this->report($shared)));
         self::assertSame(ReceiptOutcome::Applied, $this->repository->apply($this->report($ref)));
-        self::assertSame(DeliveryStatus::Unknown, $this->repository->get('a')->status());
+        self::assertSame(Status::Accepted, $this->repository->get('a')->status());
     }
 
     public function testNegativeOutcomesAndSubmissionCompatibility(): void
@@ -243,7 +244,7 @@ abstract class RepositoryTest extends TestCase
         foreach ([DeliveryStatus::Undelivered, DeliveryStatus::Delivered, DeliveryStatus::Read] as $status) {
             self::assertSame(ReceiptOutcome::Conflict, $repo->apply($this->report($pending, $status->value, $status)));
         }
-        self::assertSame(DeliveryStatus::Expired, $repo->get('c')->status());
+        self::assertSame(Status::Expired, $repo->get('c')->status());
     }
 
     public function testProgressionAndReadBeforeDelivery(): void
@@ -263,7 +264,7 @@ abstract class RepositoryTest extends TestCase
         self::assertSame(ReceiptOutcome::Applied, $repo->apply($delivered));
         self::assertSame(ReceiptOutcome::Ignored, $repo->apply($this->report($ref, 'poll', DeliveryStatus::Sent)));
         $item = $repo->get('a');
-        self::assertSame(DeliveryStatus::Read, $item->status());
+        self::assertSame(Status::Read, $item->status());
         self::assertEquals($read->occurredAt, $item->readAt);
         self::assertEquals($delivered->occurredAt, $item->deliveredAt);
         self::assertSame('read', $item->receipt->eventId);

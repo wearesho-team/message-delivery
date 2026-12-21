@@ -39,7 +39,7 @@ final class ItemTest extends TestCase
                 };
                 if ($expected === ReceiptOutcome::Applied) {
                     self::assertInstanceOf(Item::class, $projection, $transition);
-                    self::assertSame($next, $projection->status(), $transition);
+                    self::assertSame($next, $projection->receipt->status, $transition);
                 } else {
                     self::assertSame($expected, $projection, $transition);
                 }

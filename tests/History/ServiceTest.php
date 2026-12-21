@@ -141,6 +141,6 @@ final class ServiceTest extends TestCase
         $service = new Service(new D\StubService($this->scope), $this->repo);
         self::assertSame(0.0, $service->balance()->getAmount());
         self::assertSame('stub-01', $service->submit($this->request)[0]->gatewayId);
-        self::assertSame(D\DeliveryStatus::Unknown, $this->repo->get('01')->status());
+        self::assertSame(D\Status::Accepted, $this->repo->get('01')->status());
     }
 }

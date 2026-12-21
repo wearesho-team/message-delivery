@@ -9,6 +9,7 @@ use Wearesho\Delivery\DuplicateClaimException;
 use Wearesho\Delivery\Request;
 use Wearesho\Delivery\SubmissionResult;
 
+/** Capture a StatusChanged for each effective transition atomically with the state change. */
 interface RepositoryInterface
 {
     /**
@@ -20,6 +21,7 @@ interface RepositoryInterface
     /** Store the immediate outcome once. Never overwrite an earlier result. */
     public function record(SubmissionResult $result): void;
 
+    /** Trusted lookup by globally unique ID, including any reserved work. Check scope before disclosure. */
     public function get(string $attemptId): ?Item;
 
     /** Resolve, deduplicate and advance under one transaction. See RepositoryTest. */

@@ -17,13 +17,50 @@ Declare Carbon explicitly if your own code needs it.
 |---|---|
 | `MessageInterface`, `Message`, `Options`, `balance()` | Same public contracts. Attempt snapshots copy text, recipient and nested scalar/null options. Convert objects to values first |
 | `name()` | `scope()->provider` and a separate `scope()->account` alias |
-| `send($message)` and `Batch\ServiceInterface::batch()` | `submit(new Request($scope, $requestId, ...$attempts))` for one or many recipients |
+| `send($message)` and `Batch\ServiceInterface::batch()` | Inject `SenderInterface` and receive `DispatchResult` snapshots. Use `submit(Request)` for explicit wire operations |
 | `Batch\Service` and `Batch\ServiceTrait` | Removed. Group compatible messages into one request per actual call and validate all chunks first |
 | `ResultInterface`, `Result` and `Result\Status` | `SubmissionResult` for intake, `DeliveryReceipt` for evidence. Read the message from the attempt |
-| `status()->isSuccess()` | `$result->isAccepted()` for acceptance counts. `$item->status()->isDelivered()` for delivery. Keep attempt limits independent of delayed receipts |
+| `status()->isSuccess()` | `$result->submission?->isAccepted()` for recorded acceptance. `$item->status()->isDelivered()` for delivery. Keep attempt limits independent of delayed receipts |
 | `History\ItemInterface`, numeric history primary key | Immutable `History\Item` read by attempt ID. Keep database primary keys internal |
 | `add/batch/update/getByResultId/getById` | `claim/record/apply/get`. Use the repository conformance suite for replacements |
 | `StubService` reporting delivery | Offline acceptance with a deterministic gateway ID. Apply explicit reports in tests |
+
+## Ordinary SMS
+
+Configure `new D\Sender($adapter, $repository)` at the composition root and inject
+`D\SenderInterface` in consumers. A compatible queued implementation can use the
+same binding. Only use the low-level API below for explicit caller-owned identities.
+All snippets use `use Wearesho\Delivery as D;`.
+
+```php
+function notify(D\SenderInterface $sender, D\Message $first, D\Message $second): array
+{
+    $one = $sender->send(new D\Message('Hello', '+12025550101'));
+    return [$one, ...$sender->batch([$first, $second])];
+}
+```
+
+A synchronous snapshot holds the submission result, including a proven NotSent.
+Queued snapshots are provisional until the outer transaction commits. They have
+no submission. Read `$repository->get($id)?->status()` on the writer and derive
+the stage with `$status->stage()`. Keep queued rows out of matching and reject
+recording before claim. Preserve current evidence and record each effective
+transition atomically. See [event delivery](README.md#effective-status).
+
+The sender materializes and validates a complete batch before dispatch. Invalid
+input throws directly. Rejection or missing results remain per-item outcomes.
+On `SubmissionInterrupted`, `attemptIds` is in input order. `completed` maps original
+zero-based positions to results of finished requests. Read history separately for
+`interrupted` positions, since partial results can survive a failure. `unstarted`
+lists positions in later requests. Inspect `getPrevious()` for the cause. Never
+retry the entire batch. An admission transaction can have an uncertain commit.
+Recover ready work and reconcile claims before any further action.
+
+Implement `RequestPlannerInterface::planRequests(array $attempts)` on a scoped
+adapter to support the high-level sender. Keep IDs and original messages intact.
+Add correlation keys, group and split into requests with unique IDs. Core checks
+scope, message integrity, plan-wide client ID uniqueness, exact coverage and each
+adapter's preflight. Generating IDs can consume sequence numbers even on failure.
 
 ## Adapter contract
 

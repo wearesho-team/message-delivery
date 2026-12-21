@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Wearesho\Delivery\History;
 
+use Psr\EventDispatcher\EventDispatcherInterface;
+use Wearesho\Delivery\StatusChanged;
 use Wearesho\Delivery\DeliveryReceipt;
 use Wearesho\Delivery\DuplicateClaimException;
 use Wearesho\Delivery\Reference;
@@ -19,6 +21,38 @@ final class MemoryRepository implements RepositoryInterface
 
     /** @var array<string, DeliveryReceipt> */
     private array $events = [];
+
+    /** @var array<string,StatusChanged> */
+    private array $pending = [];
+    private bool $dispatching = false;
+
+    /** Synchronously drain in order. A failed event stays at the head for retry. */
+    public function dispatchEvents(EventDispatcherInterface $dispatcher): void
+    {
+        if ($this->dispatching) {
+            throw new \LogicException('Already dispatching events');
+        }
+        $this->dispatching = true;
+        try {
+            while ($this->pending) {
+                $id = array_key_first($this->pending);
+                $dispatcher->dispatch($this->pending[$id]);
+                unset($this->pending[$id]);
+            }
+        } finally {
+            $this->dispatching = false;
+        }
+    }
+
+    private function save(Item $item): void
+    {
+        $id = $item->attempt->id;
+        $event = StatusChanged::between($id, $this->get($id)?->status(), $item->status());
+        $this->items[$id] = $item;
+        if ($event !== null) {
+            $this->pending[$event->eventId] = $event;
+        }
+    }
 
     public function claim(Request $request): void
     {
@@ -40,13 +74,15 @@ final class MemoryRepository implements RepositoryInterface
             }
             $claims[$attempt->id] = new Item($request->scope, $request->id, $attempt, $claimedAt);
         }
-        $this->items += $claims;
+        foreach ($claims as $item) {
+            $this->save($item);
+        }
     }
 
     public function record(SubmissionResult $result): void
     {
         $item = $this->get($result->attemptId) ?? throw new \LogicException('Unclaimed attempt');
-        $this->items[$result->attemptId] = $item->withResult($result);
+        $this->save($item->withResult($result));
     }
 
     public function get(string $attemptId): ?Item
@@ -67,7 +103,7 @@ final class MemoryRepository implements RepositoryInterface
         }
         $projection = $item->project($receipt);
         if ($projection instanceof Item) {
-            $this->items[$item->attempt->id] = $projection;
+            $this->save($projection);
             $this->events[$key] = $receipt;
             return ReceiptOutcome::Applied;
         }

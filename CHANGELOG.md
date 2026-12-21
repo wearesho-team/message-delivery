@@ -4,6 +4,8 @@ Wearesho Message Delivery
 3.0.0 (unreleased)
 ------------------
 
+- Add a provider-independent sender, effective status snapshots, ordered batch
+  results, interruption details and PSR-14 status transitions.
 - Replace single and batch result APIs with scoped requests, per-recipient attempts
   and separate submission results and delivery receipts.
 - Add optional lookup and webhook contracts and reusable history conformance tests.
